@@ -1,0 +1,87 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "langchain-cuehuman"
+version = "0.1.0"
+description = "Human-in-the-loop for LangChain and LangGraph: ask a human by email or SMS for a decision, a file or form data, and resume the run with a verified, signed response."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "CueHuman" }]
+keywords = ["langchain", "langgraph", "human-in-the-loop", "ai-agents", "approval", "cuehuman"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = [
+    "langchain-core>=1.0.0,<2.0.0",
+    "langgraph>=1.0.0,<2.0.0",
+    "httpx>=0.27.0,<1.0.0",
+]
+
+[project.optional-dependencies]
+# The receipt check. cryptography 48 is the first whose standard download checks both of a
+# receipt's signatures (46 has no ML-DSA, and 47 has it only on other backends).
+receipts = ["cryptography>=48.0.0", "rfc8785>=0.1.4"]
+
+[project.urls]
+Homepage = "https://cuehuman.ai"
+Documentation = "https://cuehuman.ai/docs"
+Repository = "https://github.com/cuehuman/langchain-cuehuman"
+Issues = "https://github.com/cuehuman/community/issues"
+
+[dependency-groups]
+test = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "pytest-socket>=0.7.0",
+    # The approval gate is tested against LangChain's real human-in-the-loop middleware.
+    "langchain>=1.4.6,<2.0.0",
+    # LangChain's standard tests for tools. Pinned, as LangChain advises: a new release can add tests.
+    # They need Python 3.11; on 3.10 that one test file is skipped.
+    "langchain-tests==1.2.0; python_version >= '3.11'",
+    "cryptography>=48.0.0",
+    "rfc8785>=0.1.4",
+]
+lint = ["ruff>=0.8.0", "mypy>=1.13.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/langchain_cuehuman"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "README.md", "LICENSE", "pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "--strict-markers"
+
+[tool.ruff]
+line-length = 160
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "S"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S105", "S106", "ASYNC"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+files = ["src"]
+
+[[tool.mypy.overrides]]
+module = ["rfc8785"]
+ignore_missing_imports = true

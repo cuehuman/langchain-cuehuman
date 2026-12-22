@@ -1,0 +1,206 @@
+"""A human's approval for a tool call, by email or SMS.
+
+LangChain's `HumanInTheLoopMiddleware` pauses an agent before a tool runs and applies a
+decision when the run is resumed. It does not reach the human. `ApprovalGate` does that part:
+it sends each paused call to a human as a CueHuman request and resumes the run with their answer.
+
+The agent must be built with `interrupt_mode="per_call"`, so each tool call has its own pause
+and its own request:
+
+    HumanInTheLoopMiddleware(
+        interrupt_on={"issue_refund": {"allowed_decisions": ["approve", "reject"]}},
+        interrupt_mode="per_call",
+    )
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+from langgraph.types import Command
+
+from ._generated import ANSWERED_STATUSES
+from .client import AsyncCueHuman, CueHuman, Recipient, Request, recipient_fields
+from .events import Event
+from .resume import _stops_waiting, task_id
+
+HumanFor = Recipient | Callable[[dict[str, Any]], Recipient]
+
+
+class ApprovalGateError(Exception):
+    """The agent is not set up the way the gate needs."""
+
+
+def _approval_call(paused: Any) -> dict[str, Any] | None:
+    """The tool call a pause is about, or None when the pause is not a tool approval."""
+    value = getattr(paused, "value", None)
+    if not isinstance(value, dict):
+        return None
+    if "action_requests" in value:
+        raise ApprovalGateError(
+            'The agent pauses once for several tool calls. Build it with HumanInTheLoopMiddleware(..., interrupt_mode="per_call") '
+            "(langchain 1.4.6 or later), so each call gets its own request."
+        )
+    return value if value.get("type") == "tool_approval" else None
+
+
+def _question(call: dict[str, Any]) -> str:
+    return str(call.get("description") or f"An AI agent wants to run `{call.get('name')}` with {call.get('args')}. Do you approve?")
+
+
+class ApprovalGate:
+    """Sends each tool call the agent is paused on to a human as a request, and resumes the run with their answer.
+
+    `human` is who each request is sent to: `{"email": ...}`, `{"sms": ...}` or a stored human's
+    `{"organization_human_id": ...}`, or a function that returns one of those for a paused
+    call (a dict with the tool's `name` and `args`).
+
+    Give `webhook_name` or `callback_url` so CueHuman tells your application when the human
+    answers, and pass the event to `handle` (or `ahandle`).
+    """
+
+    def __init__(
+        self,
+        agent: Any,
+        *,
+        human: HumanFor,
+        client: CueHuman | None = None,
+        async_client: AsyncCueHuman | None = None,
+        approve: str = "Approve",
+        reject: str = "Reject",
+        expires_in_seconds: int | None = None,
+        webhook_name: str | None = None,
+        callback_url: str | None = None,
+        verify_human: bool | None = None,
+    ):
+        self.agent = agent
+        self.human = human
+        self.approve = approve
+        self.reject = reject
+        self._client = client
+        self._async_client = async_client
+        self._options = {
+            "expires_in_seconds": expires_in_seconds,
+            "webhook_name": webhook_name,
+            "callback_url": callback_url,
+            "verify_human": verify_human,
+        }
+
+    @property
+    def client(self) -> CueHuman:
+        if self._client is None:
+            self._client = CueHuman()
+        return self._client
+
+    @property
+    def async_client(self) -> AsyncCueHuman:
+        if self._async_client is None:
+            self._async_client = AsyncCueHuman()
+        return self._async_client
+
+    def _ask_fields(self, thread_id: str, paused: Any, call: dict[str, Any]) -> dict[str, Any]:
+        human = self.human(call) if callable(self.human) else self.human
+        return {
+            # How the answer finds the run and the call. Safe to send again: the same ID never creates a second request.
+            "external_task_id": task_id(thread_id, paused.id),
+            "prompt": _question(call),
+            "options": [self.approve, self.reject],
+            "allow_comment": True,
+            **self._options,
+            **recipient_fields(human),
+        }
+
+    def _decision(self, request: Request, unreachable: bool) -> dict[str, Any]:
+        """Only an explicit approval lets the call run. Everything else is a rejection that says so."""
+        answered = request["status"] in ANSWERED_STATUSES
+        if answered and (request.get("result") or {}).get("choice") == self.approve:
+            return {"type": "approve"}
+        if answered:
+            return {"type": "reject", "message": request.get("comment") or "The human rejected this call."}
+        if unreachable:
+            reason = "the human could not be reached"
+        else:
+            reason = "the request was canceled" if request["status"] == "canceled" else "the request expired"
+        return {"type": "reject", "message": f"No human approved this call ({reason}), so it did not run. Do not try again."}
+
+    @staticmethod
+    def _config(thread_id: str) -> dict[str, Any]:
+        return {"configurable": {"thread_id": thread_id}}
+
+    @staticmethod
+    def _target(request: Request) -> tuple[str, str] | None:
+        """The thread and the paused call a request was made for, read from the request itself."""
+        external_task_id = str(request.get("external_task_id") or "")
+        if ":" not in external_task_id:
+            return None
+        thread_id, paused_id = external_task_id.rsplit(":", 1)
+        return thread_id, paused_id
+
+    # --- synchronous ---
+
+    def ask(self, thread_id: str) -> list[Request]:
+        """Creates one request for each tool call the run is paused on. Safe to call again."""
+        asked = []
+        for paused in self.agent.get_state(self._config(thread_id)).interrupts:
+            call = _approval_call(paused)
+            if call is not None:
+                asked.append(self.client.create_request(**self._ask_fields(thread_id, paused, call)))
+        return asked
+
+    def invoke(self, agent_input: Any, thread_id: str, **kwargs: Any) -> Any:
+        """Runs the agent until it finishes or pauses, then sends each paused call to a human."""
+        result = self.agent.invoke(agent_input, self._config(thread_id), **kwargs)
+        self.ask(thread_id)
+        return result
+
+    def handle(self, event: Event, **kwargs: Any) -> Any | None:
+        """Resumes the run with the human's decision, then sends any call it pauses on next.
+
+        Returns what the agent returned. Returns `None`, and resumes nothing, when the event
+        does not end the wait, or when no run is paused on that call (a repeated or late event).
+        """
+        if not event.ends_wait:
+            return None
+        request = self.client.get_request(event.request_id)
+        target = self._target(request)
+        stops, unreachable = _stops_waiting(event, request)
+        if target is None or not stops:
+            return None
+        thread_id, paused_id = target
+        if paused_id not in [paused.id for paused in self.agent.get_state(self._config(thread_id)).interrupts]:
+            return None
+        resume: Command[Any] = Command(resume={paused_id: self._decision(request, unreachable)})
+        return self.invoke(resume, thread_id, **kwargs)
+
+    # --- asynchronous ---
+
+    async def aask(self, thread_id: str) -> list[Request]:
+        """`ask`, for an async application."""
+        asked = []
+        for paused in (await self.agent.aget_state(self._config(thread_id))).interrupts:
+            call = _approval_call(paused)
+            if call is not None:
+                asked.append(await self.async_client.create_request(**self._ask_fields(thread_id, paused, call)))
+        return asked
+
+    async def ainvoke(self, agent_input: Any, thread_id: str, **kwargs: Any) -> Any:
+        """`invoke`, for an async application."""
+        result = await self.agent.ainvoke(agent_input, self._config(thread_id), **kwargs)
+        await self.aask(thread_id)
+        return result
+
+    async def ahandle(self, event: Event, **kwargs: Any) -> Any | None:
+        """`handle`, for an async application."""
+        if not event.ends_wait:
+            return None
+        request = await self.async_client.get_request(event.request_id)
+        target = self._target(request)
+        stops, unreachable = _stops_waiting(event, request)
+        if target is None or not stops:
+            return None
+        thread_id, paused_id = target
+        if paused_id not in [paused.id for paused in (await self.agent.aget_state(self._config(thread_id))).interrupts]:
+            return None
+        resume: Command[Any] = Command(resume={paused_id: self._decision(request, unreachable)})
+        return await self.ainvoke(resume, thread_id, **kwargs)

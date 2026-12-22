@@ -1,0 +1,89 @@
+name: Publish the Python package
+
+# Runs in the public repository, cuehuman/langchain-cuehuman, when a release tag arrives.
+# There it is .github/workflows/publish-python.yml, and the package is in the `python` folder.
+#
+# It tests the package on the oldest and the newest Python it supports, builds it, and
+# publishes it to PyPI by trusted publishing (OIDC): no PyPI token is stored anywhere. The
+# trusted publisher on pypi.org names this repository and this file, so renaming the file
+# stops the publish.
+#
+# This file is written in CueHuman's main codebase and arrives here with each release, like
+# every other file in the `python` folder.
+
+on:
+  push:
+    tags: ['python-v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-python
+  cancel-in-progress: false
+
+env:
+  UV_VERSION: 0.11.17
+
+jobs:
+  test:
+    name: Tests on Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        python: ['3.10', '3.13']
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install --quiet "uv==${UV_VERSION}"
+      - run: uv sync --locked --group test --extra receipts
+      # The unit tests call nothing outside the runner: sockets are refused.
+      - run: uv run pytest tests/unit_tests --disable-socket --allow-unix-socket
+
+  publish:
+    name: PyPI
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # PyPI trusted publishing
+      contents: read
+    defaults:
+      run:
+        working-directory: python
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install --quiet "uv==${UV_VERSION}"
+
+      - name: The tag and pyproject.toml name one version
+        id: version
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml | head -1)"
+          test "python-v${version}" = "${GITHUB_REF_NAME}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: uv build
+
+      # A version on PyPI can never be published again, so "is it there already" is asked
+      # first. That lets this job be run again after a failure in a later step.
+      - name: Publish to PyPI
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if curl --silent --fail --output /dev/null "https://pypi.org/pypi/langchain-cuehuman/${VERSION}/json"; then
+            echo "langchain-cuehuman ${VERSION} is already on PyPI."
+          else
+            uv publish --trusted-publishing always
+            echo "Published langchain-cuehuman ${VERSION}."
+          fi
