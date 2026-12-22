@@ -8,6 +8,10 @@ The convention, the same as CueHuman's LangGraph samples:
 
 `resume_graph` then needs only the event: it reads the request, finds the run that is paused
 on it, and resumes that run once.
+
+An `external_task_id` names one request. A run that asks more than once gives each request
+a label of its own, `task_id(thread_id, "refund-1042")`: a second create with an ID whose
+request has ended is refused.
 """
 
 from __future__ import annotations
@@ -17,7 +21,8 @@ from typing import Any
 
 from langgraph.types import Command
 
-from ._generated import ANSWERED_STATUSES, ENDED_STATUSES
+from ._generated import ANSWERED_STATUSES, ENDED_STATUSES, EXTERNAL_TASK_ID_MAX_LENGTH
+from ._locks import request_lock, request_lock_async
 from .client import AsyncCueHuman, CueHuman, Request
 from .events import Event
 
@@ -25,16 +30,52 @@ ThreadIdOf = Callable[[Request], "str | None"]
 
 
 def task_id(thread_id: str, label: str | None = None) -> str:
-    """The `external_task_id` for a request a run waits on: the thread ID, or the thread ID, a colon and a label."""
-    return thread_id if label is None else f"{thread_id}:{label}"
+    """The `external_task_id` for a request a run waits on: the thread ID, or the thread ID, a colon and a label.
+
+    CueHuman accepts an ID of up to 255 characters and removes the spaces around one. A longer
+    ID, or one with a space at either end, could not be found again when the answer arrives, so
+    both are refused here, before anything is created.
+    """
+    task = thread_id if label is None else f"{thread_id}:{label}"
+    if task != task.strip():
+        raise ValueError(
+            "The thread ID (or its label) begins or ends with a space, which CueHuman removes from an external_task_id, so the answer could not find the run."
+        )
+    if len(task) > EXTERNAL_TASK_ID_MAX_LENGTH:
+        raise ValueError(
+            f"The thread ID and its label make an external_task_id of {len(task)} characters. The longest CueHuman accepts is {EXTERNAL_TASK_ID_MAX_LENGTH}."
+        )
+    return task
 
 
 def thread_id_of(request: Request) -> str | None:
-    """The thread a request belongs to: its `external_task_id`, up to the last colon when it has a label."""
+    """A reading of the `external_task_id` alone: the part before its last colon, or all of it.
+
+    It cannot tell a label from a colon inside the thread ID, so `resume_graph` does not rely
+    on it: it looks for the run itself (see `resume_graph`).
+    """
     external_task_id = request.get("external_task_id")
     if not external_task_id:
         return None
     return str(external_task_id).rsplit(":", 1)[0] if ":" in str(external_task_id) else str(external_task_id)
+
+
+def _threads_to_try(request: Request, thread_id: str | ThreadIdOf | None) -> list[str]:
+    """The thread you named, or else the `external_task_id` whole, then each shorter part that ends before a colon.
+
+    A thread ID may hold colons, and so may a label, so the ID alone does not say where the
+    thread ID ends. The run that is paused on this request does.
+    """
+    if thread_id is not None:
+        named = thread_id(request) if callable(thread_id) else thread_id
+        return [named] if named else []
+    rest = str(request.get("external_task_id") or "")
+    threads = [rest] if rest else []
+    while ":" in rest:
+        rest = rest.rsplit(":", 1)[0]
+        if rest:
+            threads.append(rest)
+    return threads
 
 
 def answer_of(request: Request, *, unreachable: bool = False) -> dict[str, Any]:
@@ -91,22 +132,25 @@ def resume_graph(
     does not end the wait, when no run is paused on that request (a repeated or late event),
     or when the request has not in fact ended.
 
-    `thread_id` is needed only when the `external_task_id` does not follow the convention
-    above: the thread ID itself, or a function that returns it for a request.
+    The run is found from the request's `external_task_id`: the whole ID is tried as the
+    thread ID, then each shorter part that ends before a colon, and the first thread that is
+    paused on this request is resumed. `thread_id` is needed only when the ID does not hold
+    the thread ID at all: the thread ID itself, or a function that returns it for a request.
     """
     if not event.ends_wait:
         return None
     client = client or CueHuman()
     request = client.get_request(event.request_id)
-    thread = thread_id(request) if callable(thread_id) else thread_id or thread_id_of(request)
-    if not thread:
-        return None
-    config = {"configurable": {"thread_id": thread}}
-    paused = _paused_on(graph.get_state(config).interrupts, request["request_id"])
     stops, unreachable = _stops_waiting(event, request)
-    if paused is None or not stops:
+    if not stops:
         return None
-    return graph.invoke(Command(resume={paused.id: answer_of(request, unreachable=unreachable)}), config)
+    with request_lock(request["request_id"]):  # One resume at a time for a request: a second handler finds the run no longer paused.
+        for thread in _threads_to_try(request, thread_id):
+            config = {"configurable": {"thread_id": thread}}
+            paused = _paused_on(graph.get_state(config).interrupts, request["request_id"])
+            if paused is not None:
+                return graph.invoke(Command(resume={paused.id: answer_of(request, unreachable=unreachable)}), config)
+    return None
 
 
 async def aresume_graph(
@@ -121,12 +165,13 @@ async def aresume_graph(
         return None
     client = client or AsyncCueHuman()
     request = await client.get_request(event.request_id)
-    thread = thread_id(request) if callable(thread_id) else thread_id or thread_id_of(request)
-    if not thread:
-        return None
-    config = {"configurable": {"thread_id": thread}}
-    paused = _paused_on((await graph.aget_state(config)).interrupts, request["request_id"])
     stops, unreachable = _stops_waiting(event, request)
-    if paused is None or not stops:
+    if not stops:
         return None
-    return await graph.ainvoke(Command(resume={paused.id: answer_of(request, unreachable=unreachable)}), config)
+    async with request_lock_async(request["request_id"]):
+        for thread in _threads_to_try(request, thread_id):
+            config = {"configurable": {"thread_id": thread}}
+            paused = _paused_on((await graph.aget_state(config)).interrupts, request["request_id"])
+            if paused is not None:
+                return await graph.ainvoke(Command(resume={paused.id: answer_of(request, unreachable=unreachable)}), config)
+    return None

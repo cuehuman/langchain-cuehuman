@@ -81,7 +81,8 @@ def verify_webhook(raw_body: bytes | str, signature_header: str | None, *, secre
     if abs(time.time() - int(timestamp)) > tolerance_seconds:
         raise InvalidSignature("The signature is too old.")
     expected = hmac.new(secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, received):
+    # Compared as bytes: a header with characters outside ASCII is a wrong signature, not an error of another kind.
+    if not hmac.compare_digest(expected.encode(), received.encode()):
         raise InvalidSignature("The signature does not match the body.")
     return _event(body, signed=True)
 

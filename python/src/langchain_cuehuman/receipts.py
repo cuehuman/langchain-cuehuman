@@ -108,8 +108,9 @@ def verify_receipt(request: Mapping[str, Any], receipt: Mapping[str, Any], *, jw
     `jwks` is what `get_jwks` returned; when not given, the keys are read from CueHuman.
 
     Where the installed `cryptography` cannot check ML-DSA-87, the result is still valid on
-    the hash and the RSA signature, with `ml_dsa` set to `not_checked`. A signature that is
-    present and wrong always makes the result not valid.
+    the hash and the RSA signature, with `ml_dsa` set to `not_checked`: that signature was not
+    looked at, so nothing is known about it. A signature that was checked and is wrong always
+    makes the result not valid.
     """
     try:
         import rfc8785

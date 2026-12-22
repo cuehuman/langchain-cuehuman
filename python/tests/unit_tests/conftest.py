@@ -2,7 +2,8 @@
 
 It keeps requests the way the API does where the package depends on it: a repeated create for
 an active task returns the same request, a create for a task whose request has ended is a
-`409 external_task_id_conflict`, and reading an answered request moves it to `completed`.
+`409 external_task_id_conflict` that names that request, and reading an answered request moves
+it to `completed`.
 """
 
 from __future__ import annotations
@@ -86,13 +87,18 @@ class FakeApi:
             if http.method == "POST" and parts[3] == "nudge":
                 return httpx.Response(200, json=request)
             if http.method == "POST" and parts[3] == "reissue":
+                made = [r for r in self.requests.values() if r["reissued_from"] == request["request_id"]]
+                if made:  # A request can be reissued once.
+                    return _refuse(409, "request_already_reissued", {"request_id": made[0]["request_id"]})
                 return self._create({**{k: request[k] for k in ("prompt", "type", "schema", "human")}, **body}, reissued_from=request["request_id"])
         return _refuse(404, "not_found")
 
     def _create(self, body: dict[str, Any], reissued_from: str | None = None) -> httpx.Response:
         existing = self.by_task(body["external_task_id"])
         if existing is not None:
-            return _refuse(409, "external_task_id_conflict") if existing["status"] in ENDED else httpx.Response(200, json=existing)
+            if existing["status"] in ENDED:
+                return _refuse(409, "external_task_id_conflict", {"request_id": existing["request_id"], "status": existing["status"]})
+            return httpx.Response(200, json=existing, headers={"Idempotent-Replay": "true"})  # Only the ID is compared: the rest of the body is ignored.
         request_id = f"req_{len(self.requests) + 1:021d}"
         self.requests[request_id] = {
             "request_id": request_id, "status": "pending", "result": None, "comment": None, "deliveries": [],
@@ -101,8 +107,8 @@ class FakeApi:
         return httpx.Response(202, json=self.requests[request_id])
 
 
-def _refuse(status: int, code: str, **headers: str) -> httpx.Response:
-    return httpx.Response(status, json={"error": code, "code": code}, headers=headers)
+def _refuse(status: int, code: str, details: dict[str, Any] | None = None, **headers: str) -> httpx.Response:
+    return httpx.Response(status, json={"error": code, "code": code, **({"details": details} if details else {})}, headers=headers)
 
 
 @pytest.fixture

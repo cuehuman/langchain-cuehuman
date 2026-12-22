@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "langchain-cuehuman"
-version = "0.1.0"
+version = "0.1.1"
 description = "Human-in-the-loop for LangChain and LangGraph: ask a human by email or SMS for a decision, a file or form data, and resume the run with a verified, signed response."
 readme = "README.md"
 license = "Apache-2.0"

@@ -55,6 +55,12 @@ ENDED_STATUSES = (
 # The longest one read can stay open for an answer (`wait`), in seconds.
 LONG_POLL_MAX_SECONDS = 25
 
+# The shortest life a request can have (`expires_in_seconds`), in seconds.
+SHORTEST_EXPIRY_SECONDS = 60
+
+# The longest `external_task_id` the create call accepts, in characters.
+EXTERNAL_TASK_ID_MAX_LENGTH = 255
+
 # The receipt version this package can check, and the values its hash covers.
 RECEIPT_VERSION = 1
 RECEIPT_V1_KEYS = (

@@ -33,6 +33,7 @@ def test_a_correctly_signed_webhook_is_read() -> None:
         (BODY, signature(BODY, at=int(time.time()) - 301)),  # An old delivery, replayed.
         (BODY, None),  # No signature at all.
         (BODY, "v1=abc"),  # No timestamp.
+        (BODY, f"t={int(time.time())},v1=ünsigned"),  # Junk outside ASCII: a wrong signature, not an error of another kind.
     ],
 )
 def test_a_webhook_that_fails_the_check_is_refused(body: bytes, header: str | None) -> None:

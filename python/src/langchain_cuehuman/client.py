@@ -10,11 +10,15 @@ CueHuman docs apply unchanged.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -22,8 +26,10 @@ from ._generated import ENDED_STATUSES, LONG_POLL_MAX_SECONDS
 
 DEFAULT_API_URL = "https://api.cuehuman.ai"
 
-# How many times a call is sent when the connection drops before an answer arrives.
+# How many times a call is sent when the connection drops, or the answer is a passing failure, before it is given up.
 _ATTEMPTS = 3
+# Answers that say "not now" rather than "no": a gateway or a deploy in the way.
+_PASSING_FAILURES = (502, 503, 504)
 # The longest a wait pauses after "too many calls are waiting", whatever Retry-After says.
 _MAX_RETRY_PAUSE_SECONDS = 30.0
 
@@ -42,13 +48,15 @@ Either the API's `human` object, such as `{"email": "jane.doe@example.com"}` or
 class CueHumanError(Exception):
     """A call CueHuman refused. `code` is the API's error code, such as `human_request_limit_exceeded`."""
 
-    def __init__(self, status: int, code: str, message: str, retry_after: float | None = None):
+    def __init__(self, status: int, code: str, message: str, retry_after: float | None = None, details: Mapping[str, Any] | None = None):
         super().__init__(f"{status} {code}: {message}")
         self.status = status
         self.code = code
         self.message = message
         self.retry_after = retry_after
         """Seconds to wait before sending the call again, when the API gave a `Retry-After`."""
+        self.details: dict[str, Any] = dict(details or {})
+        """The API's `details` for this error, when it gives any."""
 
 
 def recipient_fields(recipient: Recipient) -> dict[str, Any]:
@@ -101,7 +109,109 @@ def _error(response: httpx.Response) -> CueHumanError:
         payload = {}
     header = response.headers.get("Retry-After", "")
     retry_after = float(header) if header.replace(".", "", 1).isdigit() else None
-    return CueHumanError(response.status_code, str(payload.get("code", "unknown")), str(payload.get("error", response.text)), retry_after)
+    details = payload.get("details") if isinstance(payload.get("details"), dict) else None
+    return CueHumanError(response.status_code, str(payload.get("code", "unknown")), str(payload.get("error", response.text)), retry_after, details)
+
+
+_TASK_ID_ENDED = "external_task_id_conflict"
+
+
+def _task_id_ended(error: CueHumanError) -> CueHumanError:
+    """The API's refusal of a task ID whose request has ended, with what to do about it."""
+    if not error.details.get("request_id"):  # Another agent's request holds the ID.
+        advice = " Nothing was sent. Use an `external_task_id` of your own."
+    else:
+        advice = (
+            " An `external_task_id` names one request, and this one's request has ended, so nothing was sent."
+            " Give each request its own ID: `task_id(thread_id, label)` with a different label for each request in a thread."
+        )
+    return CueHumanError(error.status, error.code, error.message + advice, error.retry_after, error.details)
+
+
+def _path(request_id: str, action: str = "") -> str:
+    # A request ID, or your own `external_task_id`, which may hold characters a path cannot.
+    return f"/v1/requests/{quote(str(request_id), safe='')}{action}"
+
+
+def _worth_another_try(method: str, status: int) -> bool:
+    # A read is also sent again after a 500. A create is not: the API can answer a create sent
+    # again after a 500 with a request that was never sent to the human.
+    return status in _PASSING_FAILURES or (status == 500 and method == "GET")
+
+
+def _created(response: httpx.Response, sent: Mapping[str, Any]) -> Request:
+    """The create call's answer, or the error it stands for."""
+    if not response.is_success:
+        error = _error(response)
+        raise _task_id_ended(error) if error.code == _TASK_ID_ENDED else error
+    request: Request = response.json()
+    # The API compares only the ID. For an ID whose request is still active it sends nothing and
+    # answers with that request, whatever this call asked. If that request asks something else,
+    # handing it back would let its answer pass for an answer to this prompt.
+    if response.headers.get("Idempotent-Replay", "").lower() == "true" and request.get("prompt") != sent["prompt"]:
+        raise CueHumanError(
+            409,
+            _TASK_ID_ENDED,
+            f"The external_task_id '{sent['external_task_id']}' already names a request that is still active and has a different prompt, "
+            "so nothing was sent for this one. An `external_task_id` names one request. Give each request its own ID: "
+            "`task_id(thread_id, label)` with a different label for each request in a thread.",
+            details={"request_id": request.get("request_id"), "status": request.get("status")},
+        )
+    return request
+
+
+def _is_reissue_of(found: Request, parent_request_id: str) -> bool:
+    return bool(found.get("reissued_from")) and found.get("reissued_from") == parent_request_id
+
+
+# True while this package calls a storage link. Such a link is a short-lived secret, and httpx
+# writes every address it calls to the log at INFO, query string and all.
+_CALLING_A_LINK: ContextVar[bool] = ContextVar("langchain_cuehuman_calling_a_link", default=False)
+
+
+class _LinksWithoutTheirSecret(logging.Filter):
+    """Cuts the query string from the address in httpx's log line for a storage link this package calls."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if _CALLING_A_LINK.get() and isinstance(record.args, tuple) and len(record.args) > 1:
+            record.args = (record.args[0], str(record.args[1]).split("?", 1)[0], *record.args[2:])
+        return True
+
+
+logging.getLogger("httpx").addFilter(_LinksWithoutTheirSecret())
+
+
+@contextmanager
+def _link_kept_out_of_the_log(what: str, link: str) -> Iterator[None]:
+    """Around one call to a storage link: neither httpx's log line nor an error's message carries the link's query string."""
+    token = _CALLING_A_LINK.set(True)
+    try:
+        yield
+    except httpx.HTTPError as error:
+        # httpx names the whole address in its error, signature included, and applications log error messages.
+        response = getattr(error, "response", None)
+        status = response.status_code if response is not None else 0
+        said = f"storage answered {status}" if response is not None else type(error).__name__
+        raise CueHumanError(status, "file_transfer_failed", f"The file could not be {what} ({said}) at {str(link).split('?', 1)[0]}") from None
+    finally:
+        _CALLING_A_LINK.reset(token)
+
+
+def _for_this_loop(made: dict[asyncio.AbstractEventLoop, Any], make: Callable[[], Any]) -> Any:
+    """One async client for each event loop: an httpx connection belongs to the loop it was opened on.
+
+    An application that calls `asyncio.run(...)` for each job or each webhook has a new loop every
+    time, and a client kept from the last one would fail with "Event loop is closed".
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return make()
+    for other in [other for other in made if other.is_closed()]:
+        del made[other]
+    if loop not in made:
+        made[loop] = make()
+    return made[loop]
 
 
 def _parse(response: httpx.Response) -> dict[str, Any]:
@@ -166,6 +276,23 @@ class CueHuman:
     ):
         self._settings = _Settings(api_key, api_url, webhook_secret, timeout)
         self._http = httpx.Client(base_url=self._settings.api_url, headers=self._settings.headers, timeout=timeout, transport=transport)
+        self._own_transport = transport is not None
+        self._twins: dict[asyncio.AbstractEventLoop, AsyncCueHuman] = {}
+
+    def _async_twin(self) -> AsyncCueHuman:
+        """An async client with this one's key, address and settings, for the event loop that is running.
+
+        For a tool or a gate that was given only this client and is then run in an async
+        application: it must not fall back to the environment's key and address.
+        """
+        if self._own_transport:
+            raise ValueError("This client has a transport of its own, which an async client cannot share. Pass `async_client=` as well.")
+        settings = self._settings
+        twin: AsyncCueHuman = _for_this_loop(
+            self._twins,
+            lambda: AsyncCueHuman(settings.api_key, api_url=settings.api_url, webhook_secret=settings.webhook_secret, timeout=settings.timeout),
+        )
+        return twin
 
     @property
     def api_url(self) -> str:
@@ -178,18 +305,23 @@ class CueHuman:
     def close(self) -> None:
         self._http.close()
 
-    def _call(self, method: str, path: str, *, json: Any = None, params: Any = None, timeout: float | None = None, repeat: bool = True) -> dict[str, Any]:
+    def _send(self, method: str, path: str, *, json: Any = None, params: Any = None, timeout: float | None = None, repeat: bool = True) -> httpx.Response:
         attempts = _ATTEMPTS if repeat else 1
         for attempt in range(attempts):
+            last = attempt == attempts - 1
             try:
                 response = self._http.request(method, path, json=json, params=params, timeout=timeout or self._settings.timeout)
             except httpx.TransportError:  # A dropped or timed-out connection.
-                if attempt == attempts - 1:
+                if last:
                     raise
-                time.sleep(2**attempt)
-                continue
-            return _parse(response)
+            else:
+                if last or not _worth_another_try(method, response.status_code):
+                    return response
+            time.sleep(2**attempt)
         raise AssertionError("unreachable")
+
+    def _call(self, method: str, path: str, *, json: Any = None, params: Any = None, timeout: float | None = None, repeat: bool = True) -> dict[str, Any]:
+        return _parse(self._send(method, path, json=json, params=params, timeout=timeout, repeat=repeat))
 
     def create_request(
         self,
@@ -212,9 +344,13 @@ class CueHuman:
         context: Mapping[str, Any] | None = None,
         config: Mapping[str, Any] | None = None,
     ) -> Request:
-        """Asks a human, by email or SMS. Safe to call again with the same `external_task_id`.
+        """Asks a human, by email or SMS.
 
-        A second call for a task whose request has ended returns that request and sends nothing.
+        Safe to call again while the request is active: the same request comes back and
+        nothing is sent twice. An `external_task_id` names one request. Once that request has
+        ended (answered, expired or canceled) the ID cannot be used again: the call raises
+        `CueHumanError` with the code `external_task_id_conflict`. A thread that asks more
+        than once gives each request its own ID with `task_id(thread_id, label)`.
         """
         body = _create_body(
             external_task_id=external_task_id, prompt=prompt, human=human, organization_human_id=organization_human_id,
@@ -224,12 +360,21 @@ class CueHuman:
                 verify_facts=verify_facts, attachments=attachments, allow_comment=allow_comment, context=context, config=config,
             ),
         )  # fmt: skip
+        return _created(self._send("POST", "/v1/requests", json=body), body)
+
+    def _create_or_read(self, **fields: Any) -> Request:
+        """`create_request` for a task ID that names one tool call or one paused call.
+
+        Such a call can be run again after its request has ended, and must then get that
+        request back. Your own code does not need this: see `create_request`.
+        """
         try:
-            return self._call("POST", "/v1/requests", json=body)
+            return self.create_request(**fields)
         except CueHumanError as error:
-            if error.code != "external_task_id_conflict":
+            ended = error.details.get("request_id") if error.code == _TASK_ID_ENDED else None
+            if not ended:
                 raise
-            return self.get_request(external_task_id)
+            return self.get_request(str(ended))
 
     def get_request(self, request_id: str, *, wait: int | None = None) -> Request:
         """Reads a request by its request ID or by your `external_task_id`.
@@ -238,48 +383,63 @@ class CueHuman:
         """
         params = None if wait is None else {"wait": wait}
         timeout = None if wait is None else wait + 15.0
-        return self._call("GET", f"/v1/requests/{request_id}", params=params, timeout=timeout)
+        return self._call("GET", _path(request_id), params=params, timeout=timeout)
 
     def wait_for_answer(self, request_id: str, *, max_wait_seconds: float) -> Request:
         """Waits until the human answers, the request ends, or the time runs out, and returns the request."""
+        return self._wait(request_id, max_wait_seconds, None)
+
+    def _wait(self, request_id: str, max_wait_seconds: float, stop: Callable[[Request], bool] | None) -> Request:
+        # `stop` is asked once for each read, and can end the wait early.
         deadline = time.monotonic() + max_wait_seconds
         request = self.get_request(request_id)
         while request["status"] not in ENDED_STATUSES and time.monotonic() < deadline:
-            try:
-                request = self.get_request(request["request_id"], wait=_wait_seconds(deadline))
-            except CueHumanError as error:
-                if error.status != 429:
-                    raise
-                time.sleep(min(_pause_after(error), max(0.0, deadline - time.monotonic())))
+            if stop is not None and stop(request):
+                break
+            while time.monotonic() < deadline:  # The next read, however often "too many calls are waiting" is the answer.
+                try:
+                    request = self.get_request(request["request_id"], wait=_wait_seconds(deadline))
+                    break
+                except CueHumanError as error:
+                    if error.status != 429:
+                        raise
+                    time.sleep(min(_pause_after(error), max(0.0, deadline - time.monotonic())))
         return request
 
     def cancel_request(self, request_id: str, *, reason: str | None = None) -> dict[str, Any]:
         """Withdraws a request that is still waiting. Its content is deleted."""
-        return self._call("POST", f"/v1/requests/{request_id}/cancel", json={} if reason is None else {"reason": reason}, repeat=False)
+        return self._call("POST", _path(request_id, "/cancel"), json={} if reason is None else {"reason": reason}, repeat=False)
 
     def reissue_request(self, request_id: str, *, external_task_id: str, **changes: Any) -> Request:
-        """Sends an expired or canceled request again, as a new request. Safe to call again.
+        """Sends an expired request again, as a new request. Safe to call again.
 
         `changes` are the reissue call's own fields, such as `expires_in_seconds` or `human`.
         """
         body = {"external_task_id": external_task_id, **{key: value for key, value in changes.items() if value is not None}}
         try:
-            return self._call("POST", f"/v1/requests/{request_id}/reissue", json=body)
+            return self._call("POST", _path(request_id, "/reissue"), json=body)
         except CueHumanError as error:
-            if error.code not in ("request_already_reissued", "external_task_id_conflict"):
+            # A reissue that was already made, by a call whose answer was lost: the error names it.
+            named = error.details.get("request_id") if error.code in ("request_already_reissued", _TASK_ID_ENDED) else None
+            if not named:
                 raise
-            return self.get_request(external_task_id)
+            found = self.get_request(str(named))
+            # The new ID can also belong to a request that has nothing to do with this one. That is the refusal it looks like.
+            if error.code == _TASK_ID_ENDED and not _is_reissue_of(found, self.get_request(request_id)["request_id"]):
+                raise
+            return found
 
     def nudge_request(self, request_id: str) -> Request:
         """Sends the human a reminder for a request that is still waiting."""
-        return self._call("POST", f"/v1/requests/{request_id}/nudge", json={}, repeat=False)
+        return self._call("POST", _path(request_id, "/nudge"), json={}, repeat=False)
 
     def upload_file(self, content: bytes, *, name: str, content_type: str) -> dict[str, Any]:
         """Uploads a file, and returns the attachment to pass in `create_request(attachments=[...])`."""
         presigned = self._call("POST", "/v1/assets/presign-upload", json=_presign_body(name, content_type, len(content)))
         upload = presigned["uploads"][0]
         # The file goes straight to storage: the same Content-Type, and no Authorization header.
-        httpx.put(upload["upload_url"], content=content, headers={"Content-Type": content_type}, timeout=120.0).raise_for_status()
+        with _link_kept_out_of_the_log("uploaded", upload["upload_url"]):
+            httpx.put(upload["upload_url"], content=content, headers={"Content-Type": content_type}, timeout=120.0).raise_for_status()
         return _attachment(upload, name)
 
     def download_files(self, request_id: str, folder: str | os.PathLike[str]) -> list[Path]:
@@ -292,8 +452,9 @@ class CueHuman:
         Path(folder).mkdir(parents=True, exist_ok=True)
         saved = []
         for file in (request.get("result") or {}).get("files") or []:
-            response = httpx.get(file["download_url"], timeout=120.0)
-            response.raise_for_status()
+            with _link_kept_out_of_the_log("downloaded", file["download_url"]):
+                response = httpx.get(file["download_url"], timeout=120.0)
+                response.raise_for_status()
             path = _file_path(folder, file)
             path.write_bytes(response.content)
             saved.append(path)
@@ -301,7 +462,7 @@ class CueHuman:
 
     def get_receipt(self, request_id: str) -> dict[str, Any]:
         """Reads the signed receipt of an answered request."""
-        return self._call("GET", f"/v1/requests/{request_id}/receipt")
+        return self._call("GET", _path(request_id, "/receipt"))
 
     def get_jwks(self) -> dict[str, Any]:
         """Reads the public keys receipts are signed with."""
@@ -322,6 +483,17 @@ class AsyncCueHuman:
     ):
         self._settings = _Settings(api_key, api_url, webhook_secret, timeout)
         self._http = httpx.AsyncClient(base_url=self._settings.api_url, headers=self._settings.headers, timeout=timeout, transport=transport)
+        self._own_transport = transport is not None
+        self._twin: CueHuman | None = None
+
+    def _sync_twin(self) -> CueHuman:
+        """A sync client with this one's key, address and settings; see `CueHuman._async_twin`."""
+        if self._own_transport:
+            raise ValueError("This client has a transport of its own, which a sync client cannot share. Pass `client=` as well.")
+        if self._twin is None:
+            settings = self._settings
+            self._twin = CueHuman(settings.api_key, api_url=settings.api_url, webhook_secret=settings.webhook_secret, timeout=settings.timeout)
+        return self._twin
 
     @property
     def api_url(self) -> str:
@@ -334,18 +506,23 @@ class AsyncCueHuman:
     async def aclose(self) -> None:
         await self._http.aclose()
 
-    async def _call(self, method: str, path: str, *, json: Any = None, params: Any = None, timeout: float | None = None, repeat: bool = True) -> dict[str, Any]:
+    async def _send(self, method: str, path: str, *, json: Any = None, params: Any = None, timeout: float | None = None, repeat: bool = True) -> httpx.Response:
         attempts = _ATTEMPTS if repeat else 1
         for attempt in range(attempts):
+            last = attempt == attempts - 1
             try:
                 response = await self._http.request(method, path, json=json, params=params, timeout=timeout or self._settings.timeout)
             except httpx.TransportError:  # A dropped or timed-out connection.
-                if attempt == attempts - 1:
+                if last:
                     raise
-                await asyncio.sleep(2**attempt)
-                continue
-            return _parse(response)
+            else:
+                if last or not _worth_another_try(method, response.status_code):
+                    return response
+            await asyncio.sleep(2**attempt)
         raise AssertionError("unreachable")
+
+    async def _call(self, method: str, path: str, *, json: Any = None, params: Any = None, timeout: float | None = None, repeat: bool = True) -> dict[str, Any]:
+        return _parse(await self._send(method, path, json=json, params=params, timeout=timeout, repeat=repeat))
 
     async def create_request(
         self,
@@ -368,7 +545,7 @@ class AsyncCueHuman:
         context: Mapping[str, Any] | None = None,
         config: Mapping[str, Any] | None = None,
     ) -> Request:
-        """Asks a human, by email or SMS. Safe to call again with the same `external_task_id`."""
+        """Asks a human, by email or SMS. Safe to call again while the request is active; see `CueHuman.create_request`."""
         body = _create_body(
             external_task_id=external_task_id, prompt=prompt, human=human, organization_human_id=organization_human_id,
             external_human_id=external_human_id, type=type, options=options, schema=schema,
@@ -377,56 +554,73 @@ class AsyncCueHuman:
                 verify_facts=verify_facts, attachments=attachments, allow_comment=allow_comment, context=context, config=config,
             ),
         )  # fmt: skip
+        return _created(await self._send("POST", "/v1/requests", json=body), body)
+
+    async def _create_or_read(self, **fields: Any) -> Request:
+        """`create_request` for a task ID that names one tool call or one paused call."""
         try:
-            return await self._call("POST", "/v1/requests", json=body)
+            return await self.create_request(**fields)
         except CueHumanError as error:
-            if error.code != "external_task_id_conflict":
+            ended = error.details.get("request_id") if error.code == _TASK_ID_ENDED else None
+            if not ended:
                 raise
-            return await self.get_request(external_task_id)
+            return await self.get_request(str(ended))
 
     async def get_request(self, request_id: str, *, wait: int | None = None) -> Request:
         """Reads a request by its request ID or by your `external_task_id`."""
         params = None if wait is None else {"wait": wait}
         timeout = None if wait is None else wait + 15.0
-        return await self._call("GET", f"/v1/requests/{request_id}", params=params, timeout=timeout)
+        return await self._call("GET", _path(request_id), params=params, timeout=timeout)
 
     async def wait_for_answer(self, request_id: str, *, max_wait_seconds: float) -> Request:
         """Waits until the human answers, the request ends, or the time runs out, and returns the request."""
+        return await self._wait(request_id, max_wait_seconds, None)
+
+    async def _wait(self, request_id: str, max_wait_seconds: float, stop: Callable[[Request], bool] | None) -> Request:
         deadline = time.monotonic() + max_wait_seconds
         request = await self.get_request(request_id)
         while request["status"] not in ENDED_STATUSES and time.monotonic() < deadline:
-            try:
-                request = await self.get_request(request["request_id"], wait=_wait_seconds(deadline))
-            except CueHumanError as error:
-                if error.status != 429:
-                    raise
-                await asyncio.sleep(min(_pause_after(error), max(0.0, deadline - time.monotonic())))
+            if stop is not None and stop(request):
+                break
+            while time.monotonic() < deadline:
+                try:
+                    request = await self.get_request(request["request_id"], wait=_wait_seconds(deadline))
+                    break
+                except CueHumanError as error:
+                    if error.status != 429:
+                        raise
+                    await asyncio.sleep(min(_pause_after(error), max(0.0, deadline - time.monotonic())))
         return request
 
     async def cancel_request(self, request_id: str, *, reason: str | None = None) -> dict[str, Any]:
         """Withdraws a request that is still waiting. Its content is deleted."""
-        return await self._call("POST", f"/v1/requests/{request_id}/cancel", json={} if reason is None else {"reason": reason}, repeat=False)
+        return await self._call("POST", _path(request_id, "/cancel"), json={} if reason is None else {"reason": reason}, repeat=False)
 
     async def reissue_request(self, request_id: str, *, external_task_id: str, **changes: Any) -> Request:
-        """Sends an expired or canceled request again, as a new request. Safe to call again."""
+        """Sends an expired request again, as a new request. Safe to call again."""
         body = {"external_task_id": external_task_id, **{key: value for key, value in changes.items() if value is not None}}
         try:
-            return await self._call("POST", f"/v1/requests/{request_id}/reissue", json=body)
+            return await self._call("POST", _path(request_id, "/reissue"), json=body)
         except CueHumanError as error:
-            if error.code not in ("request_already_reissued", "external_task_id_conflict"):
+            named = error.details.get("request_id") if error.code in ("request_already_reissued", _TASK_ID_ENDED) else None
+            if not named:
                 raise
-            return await self.get_request(external_task_id)
+            found = await self.get_request(str(named))
+            if error.code == _TASK_ID_ENDED and not _is_reissue_of(found, (await self.get_request(request_id))["request_id"]):
+                raise
+            return found
 
     async def nudge_request(self, request_id: str) -> Request:
         """Sends the human a reminder for a request that is still waiting."""
-        return await self._call("POST", f"/v1/requests/{request_id}/nudge", json={}, repeat=False)
+        return await self._call("POST", _path(request_id, "/nudge"), json={}, repeat=False)
 
     async def upload_file(self, content: bytes, *, name: str, content_type: str) -> dict[str, Any]:
         """Uploads a file, and returns the attachment to pass in `create_request(attachments=[...])`."""
         presigned = await self._call("POST", "/v1/assets/presign-upload", json=_presign_body(name, content_type, len(content)))
         upload = presigned["uploads"][0]
-        async with httpx.AsyncClient(timeout=120.0) as storage:
-            (await storage.put(upload["upload_url"], content=content, headers={"Content-Type": content_type})).raise_for_status()
+        with _link_kept_out_of_the_log("uploaded", upload["upload_url"]):
+            async with httpx.AsyncClient(timeout=120.0) as storage:
+                (await storage.put(upload["upload_url"], content=content, headers={"Content-Type": content_type})).raise_for_status()
         return _attachment(upload, name)
 
     async def download_files(self, request_id: str, folder: str | os.PathLike[str]) -> list[Path]:
@@ -436,8 +630,9 @@ class AsyncCueHuman:
         saved = []
         async with httpx.AsyncClient(timeout=120.0) as storage:
             for file in (request.get("result") or {}).get("files") or []:
-                response = await storage.get(file["download_url"])
-                response.raise_for_status()
+                with _link_kept_out_of_the_log("downloaded", file["download_url"]):
+                    response = await storage.get(file["download_url"])
+                    response.raise_for_status()
                 path = _file_path(folder, file)
                 await asyncio.to_thread(path.write_bytes, response.content)
                 saved.append(path)
@@ -445,7 +640,7 @@ class AsyncCueHuman:
 
     async def get_receipt(self, request_id: str) -> dict[str, Any]:
         """Reads the signed receipt of an answered request."""
-        return await self._call("GET", f"/v1/requests/{request_id}/receipt")
+        return await self._call("GET", _path(request_id, "/receipt"))
 
     async def get_jwks(self) -> dict[str, Any]:
         """Reads the public keys receipts are signed with."""
